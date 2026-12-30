@@ -16,8 +16,10 @@ target_compile_definitions(behavioral_core PUBLIC MASK_VERSION=0x07B0 NO_KNX_CON
 set(TPUART_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../OpenKNX-tpuart" CACHE PATH "TPUART source checkout")
 target_include_directories(behavioral_core PUBLIC ../src "${TPUART_SOURCE_DIR}/src")
 # Lets the test refuse the heap buffer of a save.
-set_source_files_properties(../src/knx/memory.cpp PROPERTIES COMPILE_DEFINITIONS
-    "$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,behavioral_core>:malloc=memory_test_malloc>")
+set(IS_BEHAVIORAL_CORE "$<STREQUAL:$<TARGET_PROPERTY:NAME>,behavioral_core>")
+set_property(SOURCE ../src/knx/memory.cpp PROPERTY COMPILE_OPTIONS
+    "$<${IS_BEHAVIORAL_CORE}:-include>"
+    "$<${IS_BEHAVIORAL_CORE}:${CMAKE_CURRENT_SOURCE_DIR}/memory_test_malloc.h>")
 add_executable(behavioral_test behavioral_test.cpp)
 target_link_libraries(behavioral_test PRIVATE behavioral_core)
 option(ENABLE_SANITIZERS "Run behavioral tests with ASan and UBSan" OFF)
