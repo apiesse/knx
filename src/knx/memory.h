@@ -41,12 +41,16 @@ class Memory
     Memory(Platform& platform, DeviceObject& deviceObject);
     virtual ~Memory();
     void readMemory();
-    void writeMemory();
-    void saveMemory();
+    /* Both return false when the image did not reach the non-volatile memory. */
+    bool writeMemory();
+    bool saveMemory();
+    /* True from a failed save until the next one that succeeds. */
+    bool saveFailed() const { return _saveFailed; }
     void addSaveRestore(SaveRestore* obj);
     void addSaveRestore(TableObject* obj);
     void loop();
 
+    /* nullptr when the request does not fit. */
     uint8_t* allocMemory(size_t size);
     void freeMemory(uint8_t* ptr);
     void writeMemory(uint32_t relativeAddress, size_t size, uint8_t* data);
@@ -65,7 +69,8 @@ class Memory
     void addToUsedList(MemoryBlock* block);
     void removeFromUsedList(MemoryBlock* block);
     void addToFreeList(MemoryBlock* block);
-    uint16_t alignToPageSize(size_t size);
+    static size_t alignToPageSize(size_t size);
+    bool writeImage();
     MemoryBlock* removeFromList(MemoryBlock* head, MemoryBlock* item);
     MemoryBlock* findBlockInList(MemoryBlock* head, uint8_t* address);
     void addNewUsedBlock(uint8_t* address, size_t size);
@@ -76,6 +81,8 @@ class Memory
     void saveBufferdEraseBlock();
 
     unsigned long _saveTimeout = 0; // timeout for saving memory
+    volatile bool _saveFailed = false; // read by other tasks
+    uint8_t _saveRetries = 0;
     VersionCheckCallback _versionCheckCallback = 0;
     Platform& _platform;
     DeviceObject& _deviceObject;

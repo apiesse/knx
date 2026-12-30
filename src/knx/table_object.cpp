@@ -173,6 +173,7 @@ bool TableObject::allocTable(uint32_t size, bool doFill, uint8_t fillByte)
         _memory.freeMemory(_data);
         _data = 0;
     }
+    _size = 0; // must never outlive the block it describes
 
     if (size == 0)
         return true;
@@ -259,7 +260,13 @@ void TableObject::loadEventLoading(const uint8_t* data)
                state. Saving first made a successful direct download appear
                unconfigured after the next reset. */
             loadState(LS_LOADED);
-            _memory.saveMemory();
+            if (!_memory.saveMemory() && _state == LS_LOADED)
+            {
+                /* ETS reads the state back: a download that a restart would lose
+                   must not look successful. */
+                loadState(LS_ERROR);
+                errorCode(E_INSUFFICIENT_NON_VOLATILE_MEMORY);
+            }
             break;
         case LE_UNLOAD:
             loadState(LS_UNLOADED);
@@ -293,6 +300,7 @@ void TableObject::loadEventLoaded(const uint8_t* data)
                 {
                     _memory.freeMemory(_data);
                     _data = 0;
+                    _size = 0;
                 }
             }
             break;
@@ -334,7 +342,8 @@ void TableObject::additionalLoadControls(const uint8_t* data)
         return;
     }
 
-    size_t size = ((data[2] << 24) | (data[3] << 16) | (data[4] << 8) | data[5]);
+    uint32_t size = 0;
+    popInt(size, data + 2);
     bool doFill = data[6] == 0x1;
     uint8_t fillByte = data[7];
     if (!allocTable(size, doFill, fillByte))
@@ -353,7 +362,8 @@ void TableObject::errorCode(ErrorCode errorCode)
 {
     uint8_t data = errorCode;
     Property* prop = property(PID_ERROR_CODE);
-    prop->write(data);
+    if (prop != nullptr) // static tables have none
+        prop->write(data);
 }
 
 uint16_t TableObject::saveSize()

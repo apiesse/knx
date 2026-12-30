@@ -2,10 +2,14 @@
 #include "espidf_platform.h"
 
 #include "TPUart/Interface/EspIdf.h"
+#include "fatal_restart.h"
+#include "esp_attr.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_system.h"
+#include "esp_task_wdt.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lwip/netdb.h"
@@ -32,6 +36,7 @@
 #include <fcntl.h>
 
 static const char *KTAG = "KNX_PLAT";
+static RTC_NOINIT_ATTR FatalRestarts s_fatal_restarts;
 
 EspIdfPlatform::EspIdfPlatform(uart_port_t uart_num, int rx_pin, int tx_pin)
     : _uart_num(uart_num), _rxPin(rx_pin), _txPin(tx_pin), _remote_addr(new sockaddr_in{})
@@ -343,11 +348,29 @@ void EspIdfPlatform::closeSecureTcpListener()
 
 void EspIdfPlatform::fatalError()
 {
-    ESP_LOGE(KTAG, "FATAL ERROR. System halted.");
-    while (true)
+    // The caller has just printed the reason; its address identifies the place.
+    const uint32_t count = s_fatal_restarts.add();
+    const uint32_t wait = FatalRestarts::waitSeconds(count);
+    ESP_LOGE(KTAG, "Fatal KNX stack error at %p, free heap %u (largest block %u). Restart no. %" PRIu32 " in %" PRIu32 " s",
+             __builtin_return_address(0), (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT), count, wait);
+    for (uint32_t elapsed = 0; elapsed < wait; ++elapsed)
     {
+        if (esp_task_wdt_status(nullptr) == ESP_OK)
+            esp_task_wdt_reset();
         vTaskDelay(pdMS_TO_TICKS(1000));
     }
+    esp_restart();
+}
+
+uint32_t EspIdfPlatform::fatalRestarts()
+{
+    return s_fatal_restarts.count();
+}
+
+void EspIdfPlatform::clearFatalRestarts()
+{
+    s_fatal_restarts.set(0);
 }
 
 uint32_t EspIdfPlatform::currentIpAddress()
@@ -618,6 +641,7 @@ uint8_t *EspIdfPlatform::getEepromBuffer(uint32_t size)
 
 void EspIdfPlatform::commitToEeprom()
 {
+    _eeprom_committed = false;
     if (_eeprom_buffer == nullptr || _nvs_handle == 0)
     {
         return;
@@ -629,6 +653,7 @@ void EspIdfPlatform::commitToEeprom()
         err = nvs_commit(_nvs_handle);
     }
 
+    _eeprom_committed = err == ESP_OK;
     if (err == ESP_OK)
     {
         ESP_LOGI(KTAG, "EEPROM committed (%" PRIu32 " bytes)", _eeprom_size);

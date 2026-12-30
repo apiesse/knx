@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Fix: a table larger than the free non-volatile memory halted the device. `Memory::allocMemory()` returns `nullptr` and the table goes to `LS_ERROR` with `E_MAX_TABLE_LENGTH_EXEEDED`, which ETS reads back
+- Fix: table sizes were aligned in 16 bits, so 0x10001 or 0xFFFFFFFD bytes became 4 or 0. Sizes are checked before the alignment
+- Fix: a save that fails (NVS, or no heap for its buffer) is no longer fatal nor silent. `Memory::writeMemory()` returns the outcome, `saveFailed()` holds it until a later save succeeds, and a table whose `LoadCompleted` was not saved goes to `LS_ERROR` with `E_INSUFFICIENT_NON_VOLATILE_MEMORY`. The delayed save is repeated up to 3 times. Platforms report the outcome with `eepromCommitted()` (default: true)
+- Fix: an unloaded table kept the size of its freed memory
+- Change (ESP-IDF): `fatalError()` logs the caller and the free heap and restarts instead of halting. From the 4th consecutive restart it first waits 30 s, doubling up to 15 minutes. The count survives in RTC memory until the application calls `clearFatalRestarts()` or the power is cycled
+- Change: received Data Secure sequence numbers are journalled ahead in blocks of up to 32 for frequent senders, instead of once per telegram. See [KNX Secure implementation notes](doc/knx_data_secure_notes.md#received-sequence-numbers)
+
 ## v2.4.0 - 2026-08-14
 
 - Update TPUart dependency to version 1.1.0

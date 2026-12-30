@@ -96,11 +96,15 @@ class Platform
     // --- commitToEeprom must save this to a non-volatile area if neccessary
     virtual uint8_t* getEepromBuffer(uint32_t size);
     virtual void commitToEeprom();
+    // --- whether the last commitToEeprom() reached the non-volatile area; platforms that cannot tell keep true
+    virtual bool eepromCommitted() const { return true; }
     // -------------------------------------------------------------------------------------------------------
 
     virtual uint8_t* getNonVolatileMemoryStart();
     virtual size_t getNonVolatileMemorySize();
     virtual void commitNonVolatileMemory();
+    // False when the last commitNonVolatileMemory() is known to have failed.
+    bool nonVolatileMemoryCommitted() const { return _memoryType != Eeprom || eepromCommitted(); }
     // address is relative to start of nonvolatile memory
     virtual uint32_t writeNonVolatileMemory(uint32_t relativeAddress, uint8_t* buffer, size_t size);
     virtual uint32_t readNonVolatileMemory(uint32_t relativeAddress, uint8_t* buffer, size_t size);

@@ -210,9 +210,9 @@ template <class P, class B> class KnxFacade : private SaveRestore
         _bau.readMemory();
     }
 
-    void writeMemory()
+    bool writeMemory()
     {
-        _bau.writeMemory();
+        return _bau.writeMemory();
     }
 
     uint16_t individualAddress()

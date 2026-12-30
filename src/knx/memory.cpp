@@ -2,8 +2,13 @@
 
 #include <stdlib.h>
 #include <string.h>
+#include <new>
 
 #include "bits.h"
+
+// Attempts to repeat a delayed save that failed. Bounded: a worn or full NVS must not
+// be rewritten forever.
+static const uint8_t kMaxSaveRetries = 3;
 
 static void wipeSaveBuffer(uint8_t* buffer, size_t size)
 {
@@ -44,7 +49,7 @@ void Memory::readMemory()
         return;
     }
 
-    uint16_t metadataBlockSize = alignToPageSize(_metadataSize);
+    size_t metadataBlockSize = alignToPageSize(_metadataSize);
     if (metadataBlockSize > flashSize)
     {
         println("KNX metadata exceeds non-volatile memory");
@@ -202,7 +207,13 @@ void Memory::readMemory()
         writeMemory(); // persist repaired references before another cold boot
 }
 
-void Memory::writeMemory()
+bool Memory::writeMemory()
+{
+    _saveFailed = !writeImage();
+    return !_saveFailed;
+}
+
+bool Memory::writeImage()
 {
     // first get the necessary size of the writeBuffer
     size_t writeBufferSize = _metadataSize;
@@ -225,15 +236,13 @@ void Memory::writeMemory()
     if (metadataBlockSize > flashSize || writeBufferSize > flashSize || writeBufferSize == 0)
     {
         println("KNX save exceeds non-volatile memory");
-        _platform.fatalError();
-        return;
+        return false;
     }
     uint8_t* buffer = static_cast<uint8_t*>(malloc(writeBufferSize));
     if (buffer == nullptr)
     {
         println("KNX save heap allocation failed");
-        _platform.fatalError();
-        return;
+        return false;
     }
     // Every record is bounded independently before it is copied into the
     // platform EEPROM buffer. This also prevents metadata from overwriting
@@ -279,8 +288,7 @@ void Memory::writeMemory()
                 println("_data of TableObject not in _usedList");
                 wipeSaveBuffer(buffer, writeBufferSize);
                 free(buffer);
-                _platform.fatalError();
-                return;
+                return false;
             }
             bufferPos = pushWord(block->size, bufferPos);
         }
@@ -295,18 +303,18 @@ void Memory::writeMemory()
     if (!complete)
     {
         println("KNX save metadata record exceeds reserved area");
-        _platform.fatalError();
-        return;
+        return false;
     }
     _platform.commitNonVolatileMemory();
+    return _platform.nonVolatileMemoryCommitted();
 }
 
-void Memory::saveMemory()
+bool Memory::saveMemory()
 {
     /* Persist table metadata and backing data, not merely a pending platform
        buffer. TableObject invokes this at LE_LOAD_COMPLETED; committing alone
        discarded a direct ETS-style download on the next restart. */
-    writeMemory();
+    return writeMemory();
 }
 
 void Memory::addSaveRestore(SaveRestore* obj)
@@ -332,6 +340,12 @@ void Memory::addSaveRestore(TableObject* obj)
 
 uint8_t* Memory::allocMemory(size_t size)
 {
+    // Checked before aligning, which could wrap. The block size is also persisted in 16 bits.
+    if (size == 0 || size > UINT16_MAX - 3U || size > _platform.getNonVolatileMemorySize())
+    {
+        println("Table size exceeds non volatile memory!");
+        return nullptr;
+    }
     // always allocate aligned to pagesize
     size = alignToPageSize(size);
 
@@ -360,7 +374,7 @@ uint8_t* Memory::allocMemory(size_t size)
     if (!blockToUse)
     {
         println("No available non volatile memory!");
-        _platform.fatalError();
+        return nullptr;
     }
 
     if (blockToUse->size == size)
@@ -373,7 +387,12 @@ uint8_t* Memory::allocMemory(size_t size)
     else
     {
         // split block
-        MemoryBlock* newBlock = new MemoryBlock(blockToUse->address, size);
+        MemoryBlock* newBlock = new (std::nothrow) MemoryBlock(blockToUse->address, size);
+        if (newBlock == nullptr)
+        {
+            println("No heap for a table block");
+            return nullptr;
+        }
         addToUsedList(newBlock);
 
         blockToUse->address += size;
@@ -407,9 +426,11 @@ void Memory::freeMemory(uint8_t* ptr)
     {
         println("freeMemory for not used pointer called");
         _platform.fatalError();
+        return;
     }
     removeFromUsedList(block);
     addToFreeList(block);
+    _saveRetries = 0;
     _saveTimeout = millis();
     if (_saveTimeout == 0)
         _saveTimeout = 1; // prevent 0=disabled; no impact by minimal increased timeout
@@ -481,6 +502,7 @@ MemoryBlock* Memory::removeFromList(MemoryBlock* head, MemoryBlock* item)
     {
         println("invalid parameters of Memory::removeFromList");
         _platform.fatalError();
+        return head;
     }
 
     bool found = false;
@@ -500,6 +522,7 @@ MemoryBlock* Memory::removeFromList(MemoryBlock* head, MemoryBlock* item)
     {
         println("tried to remove block from list not in it");
         _platform.fatalError();
+        return head;
     }
     item->next = nullptr;
     return head;
@@ -586,7 +609,7 @@ void Memory::addToFreeList(MemoryBlock* block)
     }
 }
 
-uint16_t Memory::alignToPageSize(size_t size)
+size_t Memory::alignToPageSize(size_t size)
 {
     size_t pageSize = 4; //_platform.flashPageSize(); // align to 32bit for now, as aligning to flash-page-size causes side effects in programming
     // pagesize should be a multiply of two
@@ -696,6 +719,13 @@ void Memory::loop()
     {
         println("saveMemory timeout");
         _saveTimeout = 0;
-        writeMemory();
+        if (!writeMemory() && _saveRetries < kMaxSaveRetries)
+        {
+            // Often only a momentary lack of heap.
+            _saveRetries++;
+            _saveTimeout = millis();
+            if (_saveTimeout == 0)
+                _saveTimeout = 1;
+        }
     }
 }

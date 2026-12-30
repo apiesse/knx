@@ -39,7 +39,11 @@ class EspIdfPlatform : public Platform
     int readSecurityState(uint32_t recordId, uint8_t* data, size_t capacity) override;
     bool writeSecurityState(uint32_t recordId, const uint8_t* data, size_t length) override;
     void restart() override;
+    // Restarts the chip, after a growing wait when it keeps happening.
     void fatalError() override;
+    // Consecutive restarts caused by fatalError(); cleared by the application once stable.
+    static uint32_t fatalRestarts();
+    static void clearFatalRestarts();
 
     void setupMultiCast(uint32_t addr, uint16_t port) override;
     void closeMultiCast() override;
@@ -55,6 +59,7 @@ class EspIdfPlatform : public Platform
 
     uint8_t *getEepromBuffer(uint32_t size) override;
     void commitToEeprom() override;
+    bool eepromCommitted() const override { return _eeprom_committed; }
 
   private:
     uart_port_t _uart_num;
@@ -78,6 +83,7 @@ class EspIdfPlatform : public Platform
     nvs_handle_t _nvs_handle = 0;
     uint8_t *_eeprom_buffer = nullptr;
     uint32_t _eeprom_size = 0;
+    bool _eeprom_committed = true;
     static constexpr const char *_nvs_namespace = "eeprom";
     static constexpr const char *_nvs_key = "eeprom";
 };

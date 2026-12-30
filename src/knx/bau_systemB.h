@@ -27,7 +27,7 @@ class BauSystemB : protected BusAccessUnit
 
     Memory& memory();
     void readMemory();
-    void writeMemory();
+    bool writeMemory();
     // cEMI M_Prop v1 and M_Reset have anonymous management identity, including
     // when transported inside an authenticated KNXnet/IP Secure session.
     bool anonymousManagementWriteAllowed() { return managementWriteAllowed(SecurityControl{}); }

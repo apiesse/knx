@@ -395,6 +395,51 @@ uint64_t SecurityInterfaceObject::configuredReplayFloor(uint16_t sender)
     return sixBytesToUInt64(bytes);
 }
 
+uint32_t SecurityInterfaceObject::replayRecord(bool toolAccess, uint16_t sender)
+{
+    return (toolAccess ? UINT32_C(0x20000) : UINT32_C(0x10000)) | sender;
+}
+
+void SecurityInterfaceObject::raiseReplayFloor(ReplayState& entry, uint64_t floor)
+{
+    if (floor <= entry.sequence)
+        return;
+    const uint64_t reserved = entry.sequence + entry.ahead;
+    entry.ahead = floor < reserved ? static_cast<uint8_t>(reserved - floor) : 0;
+    entry.sequence = floor;
+}
+
+void SecurityInterfaceObject::settle(unsigned index)
+{
+    ReplayState& entry = _replay[index];
+    // On failure the journal keeps the higher number, which is safe.
+    if (!entry.occupied || !entry.ahead ||
+        !persistSequence(replayRecord(index >= KNX_SECURE_SENDERS, entry.sender), entry.sequence))
+        return;
+    entry.ahead = 0;
+    entry.reservedAt = millis();
+}
+
+void SecurityInterfaceObject::settleIncomingSequences()
+{
+    for (unsigned index = 0; index < KNX_SECURE_SENDERS + KNX_SECURE_TOOL_SENDERS; ++index)
+        settle(index);
+}
+
+void SecurityInterfaceObject::loop()
+{
+    const uint32_t now = millis();
+    if (now - _settledAt < 1000)
+        return;
+    _settledAt = now;
+    for (unsigned index = 0; index < KNX_SECURE_SENDERS + KNX_SECURE_TOOL_SENDERS; ++index)
+        if (_replay[index].ahead && now - _replay[index].reservedAt >= KNX_SECURE_REPLAY_SETTLE_MS)
+        {
+            settle(index);
+            return; // one flash write per call
+        }
+}
+
 SecurityInterfaceObject::ReplayState* SecurityInterfaceObject::replayState(bool toolAccess, uint16_t sender)
 {
     ReplayState* empty = nullptr;
@@ -405,21 +450,22 @@ SecurityInterfaceObject::ReplayState* SecurityInterfaceObject::replayState(bool 
         ReplayState& entry = _replay[index];
         if (entry.occupied && entry.sender == sender)
         {
-            const uint64_t floor = toolAccess ? 0 : configuredReplayFloor(sender);
-            if (floor > entry.sequence)
-                entry.sequence = floor;
+            raiseReplayFloor(entry, toolAccess ? 0 : configuredReplayFloor(sender));
             return &entry;
         }
         if (!entry.occupied && !empty)
             empty = &entry;
     }
-    // Every accepted floor is durable. A full cache can safely evict a sender
-    // and recover its floor from the journal later; historical ETS tool IAs or
+    // The journal is never below an accepted floor. A full cache can safely evict a
+    // sender and recover its floor from the journal later; historical ETS tool IAs or
     // a replaced sender table must not permanently exhaust the runtime cache.
     if (!empty)
+    {
+        settle(begin);
         empty = &_replay[begin];
+    }
     uint64_t sequence = 0;
-    if (!readSequence((toolAccess ? UINT32_C(0x20000) : UINT32_C(0x10000)) | sender, sequence))
+    if (!readSequence(replayRecord(toolAccess, sender), sequence))
         return nullptr;
     // ETS supplies the initial data replay floor; tools have an independent table.
     if (!toolAccess)
@@ -428,9 +474,9 @@ SecurityInterfaceObject::ReplayState* SecurityInterfaceObject::replayState(bool 
         if (floor > sequence)
             sequence = floor;
     }
+    *empty = ReplayState{};
     empty->sender = sender;
     empty->sequence = sequence;
-    empty->toolAccess = toolAccess;
     empty->occupied = true;
     return empty;
 }
@@ -446,9 +492,7 @@ uint64_t SecurityInterfaceObject::lastValidSequenceNumber(bool toolAccess, uint1
         ReplayState& entry = _replay[index];
         if (entry.occupied && entry.sender == sender)
         {
-            const uint64_t floor = toolAccess ? 0 : configuredReplayFloor(sender);
-            if (floor > entry.sequence)
-                entry.sequence = floor;
+            raiseReplayFloor(entry, toolAccess ? 0 : configuredReplayFloor(sender));
             return entry.sequence;
         }
     }
@@ -456,7 +500,7 @@ uint64_t SecurityInterfaceObject::lastValidSequenceNumber(bool toolAccess, uint1
     // slot here: spoofed IAs with invalid MACs could otherwise exhaust the cache
     // and deny genuine ETS traffic. Only authenticated acceptance inserts slots.
     uint64_t sequence = 0;
-    if (!readSequence((toolAccess ? UINT32_C(0x20000) : UINT32_C(0x10000)) | sender, sequence))
+    if (!readSequence(replayRecord(toolAccess, sender), sequence))
         return kMaximumSequence;
     const uint64_t floor = toolAccess ? 0 : configuredReplayFloor(sender);
     return floor > sequence ? floor : sequence;
@@ -469,8 +513,25 @@ bool SecurityInterfaceObject::acceptIncomingSequence(bool toolAccess, uint16_t s
     ReplayState* entry = replayState(toolAccess, sender);
     if (!entry || sequence <= entry->sequence)
         return false;
-    if (!persistSequence((toolAccess ? UINT32_C(0x20000) : UINT32_C(0x10000)) | sender, sequence))
-        return false;
+    if (sequence <= entry->sequence + entry->ahead)
+        entry->ahead -= static_cast<uint8_t>(sequence - entry->sequence);
+    else
+    {
+        // A rare sender is written exactly, so an abrupt restart costs it nothing. The
+        // block doubles only while the previous one is used up within the settle time.
+        const uint32_t now = millis();
+        uint8_t block = 1;
+        if (entry->block && now - entry->reservedAt < KNX_SECURE_REPLAY_SETTLE_MS)
+            block = entry->block < KNX_SECURE_REPLAY_RESERVATION / 2 ? entry->block * 2 : KNX_SECURE_REPLAY_RESERVATION;
+        const uint64_t available = kMaximumSequence - sequence;
+        const uint8_t ahead = available < block - 1U ? static_cast<uint8_t>(available) : block - 1;
+        // Nothing is accepted unless the journal already covers it.
+        if (!persistSequence(replayRecord(toolAccess, sender), sequence + ahead))
+            return false;
+        entry->ahead = ahead;
+        entry->block = block;
+        entry->reservedAt = now;
+    }
     entry->sequence = sequence;
     if (!toolAccess)
     {
@@ -511,6 +572,7 @@ uint8_t* SecurityInterfaceObject::save(uint8_t* buffer)
 {
     buffer = pushByte(_state, buffer);
     buffer = pushByte(_securityModeEnabled, buffer);
+    settleIncomingSequences();
     // The legacy image must also skip already reserved numbers if it is restored.
     uint64_t live[2];
     for (unsigned index = 0; index < 2; ++index)
@@ -537,6 +599,7 @@ const uint8_t* SecurityInterfaceObject::restore(const uint8_t* buffer)
     _securityModeEnabled = securityModeEnabled;
 
     buffer = InterfaceObject::restore(buffer);
+    settleIncomingSequences();
     // Journal counters survive firmware/configuration image replacement and win
     // over any older ETS image.  Do not reset them in masterReset().
     for (ReplayState& entry : _replay)

@@ -3,6 +3,11 @@ project(openknx_management_policy_tests LANGUAGES C CXX)
 
 enable_testing()
 
+# bits.h includes the byte-order functions on Linux and embedded targets only.
+if(APPLE)
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include arpa/inet.h>")
+endif()
+
 file(GLOB behavioral_sources CONFIGURE_DEPENDS ../src/knx/*.cpp)
 list(FILTER behavioral_sources EXCLUDE REGEX "/(bau07B0|bau091A|bau2920|tpuart_data_link_layer)\\.cpp$")
 add_library(behavioral_core STATIC ${behavioral_sources})
@@ -10,6 +15,9 @@ target_compile_features(behavioral_core PUBLIC cxx_std_14)
 target_compile_definitions(behavioral_core PUBLIC MASK_VERSION=0x07B0 NO_KNX_CONFIG KNX_NO_PRINT KNX_FLASH_SIZE=4096)
 set(TPUART_SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../OpenKNX-tpuart" CACHE PATH "TPUART source checkout")
 target_include_directories(behavioral_core PUBLIC ../src "${TPUART_SOURCE_DIR}/src")
+# Lets the test refuse the heap buffer of a save.
+set_source_files_properties(../src/knx/memory.cpp PROPERTIES COMPILE_DEFINITIONS
+    "$<$<STREQUAL:$<TARGET_PROPERTY:NAME>,behavioral_core>:malloc=memory_test_malloc>")
 add_executable(behavioral_test behavioral_test.cpp)
 target_link_libraries(behavioral_test PRIVATE behavioral_core)
 option(ENABLE_SANITIZERS "Run behavioral tests with ASan and UBSan" OFF)

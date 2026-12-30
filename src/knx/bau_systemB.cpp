@@ -38,9 +38,9 @@ void BauSystemB::readMemory()
     _memory.readMemory();
 }
 
-void BauSystemB::writeMemory()
+bool BauSystemB::writeMemory()
 {
-    _memory.writeMemory();
+    return _memory.writeMemory();
 }
 
 Platform& BauSystemB::platform()

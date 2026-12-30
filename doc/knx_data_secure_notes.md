@@ -15,6 +15,27 @@ is compiled into the library. Do not erase or roll back journals while reusing
 keys, including on factory reset. Shared/default device serials are unsuitable
 for production; IP Secure refuses the old demonstration serial.
 
+## Received sequence numbers
+
+The journal must never hold less than the last accepted number of a sender, or a
+restart would accept old telegrams again. Writing every number costs one flash write
+per telegram; writing ahead costs the sender, after an *abrupt* restart, the numbers
+between the last accepted one and the journalled one. Group senders are not asked to
+resynchronize, so those telegrams are lost. The compromise:
+
+- the first telegram of a sender, and every one of a sender that speaks less often than
+  every 10 minutes, is journalled exactly: nothing is lost;
+- a reservation used up within 10 minutes doubles the next one, up to 32 telegrams
+  (`KNX_SECURE_REPLAY_RESERVATION`): at most 31 telegrams of a sender that was sending
+  frequently are lost;
+- a reservation older than 10 minutes (`KNX_SECURE_REPLAY_SETTLE_MS`) is written back to
+  the exact number, one flash write per second at most;
+- saving the configuration, which precedes every restart requested by ETS, writes all
+  exact numbers back. A restart decided by the application counts as abrupt.
+
+Nothing is written when the bus supply fails: the hold-up time is short and every journal
+state is already safe. An image that precedes this scheme reads the same records.
+
 IP Secure is integrated in the IP data link/tunnel server, including UDP/TCP
 sessions, discovery, tunnel ACLs and durable multicast routing. It does not
 advertise Secure local Device Management v2: local Secure transport APDUs are

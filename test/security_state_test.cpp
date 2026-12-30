@@ -6,7 +6,8 @@
 #include <map>
 #include <vector>
 
-uint32_t millis() { return 1; }
+static uint32_t now = 1;
+uint32_t millis() { return now; }
 void delay(uint32_t) {}
 void delayMicroseconds(unsigned int) {}
 void pinMode(uint32_t, uint32_t) {}
@@ -129,6 +130,7 @@ static void replayStateIsSeparatedAndDurable()
         fixture.addSender(0x1234, 25); // ETS raises an already cached sender floor
         assert(!fixture.security.acceptIncomingSequence(false, 0x1234, 24));
         assert(fixture.security.acceptIncomingSequence(false, 0x1234, 26));
+        fixture.security.settleIncomingSequences();
     }
     Fixture restarted(platform);
     restarted.addSender(0x1234); // old ETS image cannot roll replay protection back
@@ -136,6 +138,106 @@ static void replayStateIsSeparatedAndDurable()
     assert(restarted.security.lastValidSequenceNumber(true, 0x1234) == 2);
     assert(!restarted.security.acceptIncomingSequence(false, 0x1234, 20));
     assert(restarted.security.acceptIncomingSequence(false, 0x1234, 27));
+}
+
+// One telegram every interval, then the power fails without warning.
+struct ReplayRun { unsigned commits; uint64_t accepted; uint64_t floor; };
+static ReplayRun replayRun(unsigned telegrams, uint32_t interval, bool controlled, uint32_t quiet = 0)
+{
+    JournalPlatform platform;
+    ReplayRun run = {};
+    {
+        Fixture fixture(platform);
+        fixture.addSender(0x1234);
+        const auto wait = [&](uint32_t duration) {
+            for (const uint32_t end = now + duration; now != end;)
+            {
+                now += end - now < 1000 ? end - now : 1000;
+                fixture.security.loop();
+            }
+        };
+        for (unsigned count = 0; count < telegrams; ++count)
+        {
+            if (count)
+                wait(interval);
+            assert(fixture.security.acceptIncomingSequence(false, 0x1234, ++run.accepted));
+            assert(!fixture.security.acceptIncomingSequence(false, 0x1234, run.accepted));
+            assert(fixture.security.lastValidSequenceNumber(false, 0x1234) == run.accepted);
+            // At no instant may a cold start accept this telegram, or an earlier one, again.
+            Fixture restarted(platform);
+            restarted.addSender(0x1234);
+            assert(!restarted.security.acceptIncomingSequence(false, 0x1234, run.accepted));
+        }
+        wait(quiet);
+        if (controlled)
+        {
+            std::vector<uint8_t> image(fixture.security.saveSize());
+            fixture.security.save(image.data()); // as before every restart
+        }
+    }
+    run.commits = platform.commits;
+    Fixture restarted(platform);
+    restarted.addSender(0x1234);
+    run.floor = restarted.security.lastValidSequenceNumber(false, 0x1234);
+    assert(run.floor >= run.accepted);
+    assert(restarted.security.acceptIncomingSequence(false, 0x1234, run.floor + 1));
+    return run;
+}
+
+static void replayJournalIsWrittenAheadOnlyForFrequentSenders()
+{
+    // Frequent: far fewer writes than telegrams, and a bounded loss.
+    ReplayRun run = replayRun(1000, 1000, false);
+    assert(run.commits <= 1000 / KNX_SECURE_REPLAY_RESERVATION + 8);
+    assert(run.floor - run.accepted < KNX_SECURE_REPLAY_RESERVATION);
+    // Rare: every telegram is written and none is lost after a power failure.
+    run = replayRun(20, KNX_SECURE_REPLAY_SETTLE_MS + 1000, false);
+    assert(run.commits == 20 && run.floor == run.accepted);
+    // A burst settles once the sender falls silent.
+    run = replayRun(6, 1000, false, KNX_SECURE_REPLAY_SETTLE_MS + 2000);
+    assert(run.commits == 4 && run.floor == run.accepted);
+    // A controlled restart loses nothing.
+    run = replayRun(100, 1000, true);
+    assert(run.floor == run.accepted);
+}
+
+static void replayReservationEdges()
+{
+    const uint64_t maximum = UINT64_C(0xffffffffffff);
+    JournalPlatform platform;
+    Fixture fixture(platform);
+    fixture.addSender(0x1234);
+    uint64_t sequence = 0;
+    while (sequence < 4)
+        assert(fixture.security.acceptIncomingSequence(false, 0x1234, ++sequence)); // journal at 7
+    const unsigned commits = platform.commits;
+    // A failing journal blocks only what it does not cover yet.
+    platform.commitSucceeds = false;
+    while (sequence < 7)
+        assert(fixture.security.acceptIncomingSequence(false, 0x1234, ++sequence));
+    assert(!fixture.security.acceptIncomingSequence(false, 0x1234, 8));
+    assert(fixture.security.lastValidSequenceNumber(false, 0x1234) == 7);
+    platform.commitSucceeds = true;
+    assert(fixture.security.acceptIncomingSequence(false, 0x1234, 8) && platform.commits == commits + 1);
+    // ETS raises the floor inside the reservation: what is left of it still counts.
+    fixture.addSender(0x1234, 10);
+    assert(!fixture.security.acceptIncomingSequence(false, 0x1234, 10));
+    assert(fixture.security.acceptIncomingSequence(false, 0x1234, 11) && platform.commits == commits + 1);
+    {
+        Fixture restarted(platform);
+        restarted.addSender(0x1234);
+        assert(!restarted.security.acceptIncomingSequence(false, 0x1234, 11));
+    }
+    assert(fixture.security.acceptIncomingSequence(false, 0x1234, maximum - 1));
+    assert(fixture.security.acceptIncomingSequence(false, 0x1234, maximum));
+    assert(!fixture.security.acceptIncomingSequence(false, 0x1234, maximum));
+
+    // An evicted sender keeps its exact number.
+    for (uint64_t value = 1; value <= 4; ++value)
+        assert(fixture.security.acceptIncomingSequence(true, 0x2000, value));
+    for (unsigned index = 0; index < KNX_SECURE_TOOL_SENDERS; ++index)
+        assert(fixture.security.acceptIncomingSequence(true, 0x3000 + index, 1));
+    assert(fixture.security.lastValidSequenceNumber(true, 0x2000) == 4);
 }
 
 static void liveEtsSequenceFloorsAreMonotonicAndDurable()
@@ -317,6 +419,8 @@ int main()
     reservationsSurviveAbruptPowerLoss();
     failedCommitsNeverAuthorizeTraffic();
     replayStateIsSeparatedAndDurable();
+    replayJournalIsWrittenAheadOnlyForFrequentSenders();
+    replayReservationEdges();
     liveEtsSequenceFloorsAreMonotonicAndDurable();
     unauthenticatedReplayQueriesCannotExhaustSenderCache();
     provisioningErrorsAndExhaustionFailClosed();

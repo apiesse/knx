@@ -25,6 +25,14 @@
 #ifndef KNX_SECURE_SEQUENCE_RESERVATION
 #define KNX_SECURE_SEQUENCE_RESERVATION 256
 #endif
+// Received telegrams of one sender covered by a single journal write, at most.
+#ifndef KNX_SECURE_REPLAY_RESERVATION
+#define KNX_SECURE_REPLAY_RESERVATION 32
+#endif
+// Longest time a journal entry stays ahead of the last accepted number.
+#ifndef KNX_SECURE_REPLAY_SETTLE_MS
+#define KNX_SECURE_REPLAY_SETTLE_MS 600000
+#endif
 #ifndef KNX_SECURE_FAILURE_LOG_SIZE
 #define KNX_SECURE_FAILURE_LOG_SIZE 16
 #endif
@@ -43,6 +51,10 @@ public:
   bool ensureOutgoingSequenceAtLeast(bool toolAccess, uint64_t sequence);
   uint64_t lastValidSequenceNumber(bool toolAccess, uint16_t sender);
   bool acceptIncomingSequence(bool toolAccess, uint16_t sender, uint64_t sequence);
+  // Brings the journal back to the numbers really accepted. Called by save(), which
+  // precedes every controlled restart.
+  void settleIncomingSequences();
+  void loop();
   bool isKnownSender(uint16_t sender);
   void recordFailure(uint8_t code, uint16_t source, uint16_t destination,
                      uint8_t control, uint64_t sequence);
@@ -100,18 +112,30 @@ private:
   bool readSequence(uint32_t recordId, uint64_t& value);
   uint64_t configuredReplayFloor(uint16_t sender);
 
+  /* The journal holds sequence + ahead, never less than the last accepted number: no
+     restart, however abrupt, reopens a replay window. After an abrupt one the "ahead"
+     numbers are lost to the sender, so only frequent senders get any. */
   struct ReplayState
   {
-    uint16_t sender = 0;
-    uint64_t sequence = 0;
-    bool toolAccess = false;
-    bool occupied = false;
+    uint64_t sequence : 48;
+    uint64_t sender : 16;
+    uint32_t reservedAt;
+    uint8_t ahead;
+    uint8_t block; // telegrams covered by the last journal write, 0 = none yet
+    bool occupied;
+    ReplayState() : sequence(0), sender(0), reservedAt(0), ahead(0), block(0), occupied(false) {}
   };
+  static_assert(KNX_SECURE_REPLAY_RESERVATION >= 1 && KNX_SECURE_REPLAY_RESERVATION <= 128,
+                "The reservation must fit ReplayState");
   ReplayState* replayState(bool toolAccess, uint16_t sender);
+  static void raiseReplayFloor(ReplayState& entry, uint64_t floor);
+  static uint32_t replayRecord(bool toolAccess, uint16_t sender);
+  void settle(unsigned index);
   ReplayState _replay[KNX_SECURE_SENDERS + KNX_SECURE_TOOL_SENDERS];
   Platform* _platform = nullptr;
   uint64_t _nextSequence[2] = {1, 1};
   uint64_t _reservedSequence[2] = {0, 0};
+  uint32_t _settledAt = 0;
   bool _journalHealthy = false;
   bool _factoryProvisioned = false;
   uint16_t _failureCounters[4] = {};

@@ -1,13 +1,18 @@
 #include "knx/bau_systemB_device.h"
 #include "knx/cemi_frame.h"
 #include "knx/dpt.h"
+#include "fatal_restart.h"
 #include <cassert>
 #include <cstring>
 #include <vector>
 #include <cstdlib>
 #include <limits>
+#include <algorithm>
+#include <type_traits>
 
 static uint32_t now = 1;
+static bool heapExhausted = false;
+extern "C" void *memory_test_malloc(size_t size) { return heapExhausted ? nullptr : malloc(size); }
 uint32_t millis() { return now; }
 void delay(uint32_t ms) { now += ms; }
 void delayMicroseconds(unsigned int) {}
@@ -214,6 +219,136 @@ static void memoryTest() {
     releaseProperties(object);
 }
 
+// The non-volatile area behind a RAM image, as on ESP-IDF.
+class EepromPlatform : public Platform {
+public:
+    alignas(4) uint8_t image[4096], durable[4096];
+    bool healthy = true, committed = true;
+    unsigned commits = 0;
+    EepromPlatform() { memset(image, 0xff, sizeof(image)); memset(durable, 0xff, sizeof(durable)); }
+    void restart() override {}
+    void fatalError() override { std::abort(); }
+    uint8_t *getEepromBuffer(uint32_t size) override { assert(size == sizeof(image)); return image; }
+    void commitToEeprom() override {
+        ++commits;
+        committed = healthy;
+        if (healthy) memcpy(durable, image, sizeof(durable));
+    }
+    bool eepromCommitted() const override { return committed; }
+};
+
+static uint8_t loadControl(TableObject &table, std::initializer_list<uint8_t> event) {
+    uint8_t data[10] = {}, state = 0xff;
+    std::copy(event.begin(), event.end(), data);
+    table.property(PID_LOAD_STATE_CONTROL)->write(1, 1, data);
+    table.property(PID_LOAD_STATE_CONTROL)->read(1, 1, &state);
+    assert(state == table.loadState());
+    return state;
+}
+
+static uint8_t loadError(TableObject &table) {
+    uint8_t error = 0xff;
+    table.property(PID_ERROR_CODE)->read(1, 1, &error);
+    return error;
+}
+
+// Allocates through ETS's "data relative allocation" control.
+static uint8_t requestTable(TableObject &table, uint32_t size) {
+    return loadControl(table, {LE_ADDITIONAL_LOAD_CONTROLS, 0x0B, uint8_t(size >> 24), uint8_t(size >> 16),
+                               uint8_t(size >> 8), uint8_t(size), 1, 0x00});
+}
+
+static void oversizedTableTest() {
+    // 0x10001 and 0xFFFFFFFD become 4 and 0 bytes when aligned in 16 bits.
+    for (uint32_t size : {4097u, 0xFFFCu, 0xFFFDu, 0x10000u, 0x10001u, 0x7FFFFFFFu, 0xFFFFFFFDu, 0xFFFFFFFFu}) {
+        EepromPlatform p;
+        Device d(p);
+        TableObject &table = d.table();
+        assert(loadControl(table, {LE_START_LOADING}) == LS_LOADING);
+        assert(requestTable(table, size) == LS_ERROR);
+        assert(loadError(table) == E_MAX_TABLE_LENGTH_EXEEDED);
+        // ETS can unload and try again with a table that fits.
+        assert(loadControl(table, {LE_UNLOAD}) == LS_UNLOADED);
+        assert(loadControl(table, {LE_START_LOADING}) == LS_LOADING);
+        assert(requestTable(table, 6) == LS_LOADING);
+        assert(loadControl(table, {LE_LOAD_COMPLETED}) == LS_LOADED);
+        assert(p.commits == 1 && !d.memory().saveFailed());
+    }
+    // Memory used up by the other tables: refused, and nothing is damaged.
+    EepromPlatform p;
+    Device d(p);
+    uint8_t *most = d.memory().allocMemory(3000);
+    assert(most);
+    assert(!d.memory().allocMemory(1500) && !d.memory().allocMemory(0) && !d.memory().allocMemory(SIZE_MAX));
+    d.memory().freeMemory(most);
+    assert(d.memory().allocMemory(3500) == most);
+}
+
+static void failedSaveTest() {
+    EepromPlatform p;
+    {
+        Device d(p);
+        TableObject &table = d.table();
+        p.healthy = false;
+        loadControl(table, {LE_START_LOADING});
+        assert(requestTable(table, 6) == LS_LOADING);
+        assert(loadControl(table, {LE_LOAD_COMPLETED}) == LS_ERROR);
+        assert(loadError(table) == E_INSUFFICIENT_NON_VOLATILE_MEMORY && d.memory().saveFailed());
+        // No heap for the save buffer: the same outcome, not the end of the device.
+        p.healthy = true;
+        heapExhausted = true;
+        const unsigned commits = p.commits;
+        loadControl(table, {LE_UNLOAD});
+        loadControl(table, {LE_START_LOADING});
+        assert(requestTable(table, 6) == LS_LOADING);
+        assert(loadControl(table, {LE_LOAD_COMPLETED}) == LS_ERROR && p.commits == commits);
+        assert(d.memory().saveFailed());
+        heapExhausted = false;
+        // The repeated download succeeds.
+        p.healthy = true;
+        assert(loadControl(table, {LE_UNLOAD}) == LS_UNLOADED);
+        loadControl(table, {LE_START_LOADING});
+        assert(requestTable(table, 8) == LS_LOADING);
+        assert(loadControl(table, {LE_LOAD_COMPLETED}) == LS_LOADED && !d.memory().saveFailed());
+
+        // The delayed save that follows an unload is repeated, but not forever.
+        assert(loadControl(table, {LE_UNLOAD}) == LS_UNLOADED);
+        const unsigned before = p.commits;
+        p.healthy = false;
+        for (unsigned second = 0; second < 7; ++second) { now += 1000; d.memory().loop(); }
+        assert(p.commits == before + 1 && d.memory().saveFailed());
+        p.healthy = true;
+        for (unsigned second = 0; second < 7; ++second) { now += 1000; d.memory().loop(); }
+        assert(p.commits == before + 2 && !d.memory().saveFailed());
+        p.healthy = false;
+        loadControl(table, {LE_START_LOADING});
+        requestTable(table, 6);
+        d.memory().freeMemory(d.memory().allocMemory(16));
+        for (unsigned second = 0; second < 60; ++second) { now += 1000; d.memory().loop(); }
+        assert(p.commits == before + 6 && d.memory().saveFailed());
+    }
+}
+
+static void fatalRestartTest() {
+    static_assert(std::is_trivial<FatalRestarts>::value, "a constructor would clear it at boot");
+    FatalRestarts restarts;
+    memset(&restarts, 0xA5, sizeof(restarts));
+    assert(restarts.count() == 0); // power cycle
+    memset(&restarts, 0, sizeof(restarts));
+    assert(restarts.count() == 0);
+    for (uint32_t count = 1; count <= 3; ++count)
+        assert(restarts.add() == count && FatalRestarts::waitSeconds(count) == 0);
+    uint32_t previous = 0;
+    for (uint32_t count = 4; count < 100; ++count) {
+        const uint32_t wait = FatalRestarts::waitSeconds(restarts.add());
+        assert(restarts.count() == count && wait >= 30 && wait >= previous && wait <= 900);
+        previous = wait;
+    }
+    assert(previous == 900 && FatalRestarts::waitSeconds(UINT32_MAX) == 900);
+    restarts.set(0);
+    assert(restarts.count() == 0 && restarts.add() == 1);
+}
+
 static void diagnosticFlagsTest() {
     // Real ETS descriptors: C alone (old diagnostics), C/T (window heartbeat),
     // C/R/T (fixed diagnostics). Exercise both 1-byte area ID and 1-bit fault.
@@ -307,6 +442,9 @@ int main() {
     groupValueQuarantineTest();
     associationDescriptionTest();
     memoryTest();
+    oversizedTableTest();
+    failedSaveTest();
+    fatalRestartTest();
     diagnosticFlagsTest();
     enumerationCodecTest();
     FakePlatform p;

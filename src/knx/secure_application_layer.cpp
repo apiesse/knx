@@ -1013,6 +1013,7 @@ uint64_t SecureApplicationLayer::getRandomNumber()
 
 void SecureApplicationLayer::loop()
 {
+    _secIfObj.loop();
     if (_outgoingSync.active && static_cast<uint32_t>(millis() - _outgoingSync.started) >= kSyncTimeout)
         _outgoingSync.active = false;
     if (_incomingSync.active && static_cast<uint32_t>(millis() - _incomingSync.started) >= kSyncTimeout)
